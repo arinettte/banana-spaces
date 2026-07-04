@@ -2,7 +2,6 @@ import base64
 import json
 import os
 import uuid
-
 import httpx
 
 CLIENT_ID = os.getenv("GIGACHAT_CLIENT_ID", "019f2d7b-87f6-7eb2-95c9-3f46ab187df4")
@@ -13,9 +12,9 @@ MODEL = "GigaChat"
 _cached_token = None
 
 
-async def get_giga_token() -> str:
+async def get_giga_token(force_refresh: bool = False) -> str:
     global _cached_token
-    if _cached_token:
+    if _cached_token and not force_refresh:
         return _cached_token
 
     url = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
@@ -24,12 +23,10 @@ async def get_giga_token() -> str:
         "Accept": "application/json",
         "RqUID": str(uuid.uuid4()),
     }
-
     auth_str = f"{CLIENT_ID}:{CLIENT_SECRET}"
     auth_bytes = auth_str.encode("utf-8")
     auth_b64 = base64.b64encode(auth_bytes).decode("utf-8")
     headers["Authorization"] = f"Basic {auth_b64}"
-
     payload = {"scope": SCOPE}
 
     async with httpx.AsyncClient(verify=False) as client:
@@ -49,7 +46,6 @@ async def ask_llm_json(system_prompt: str, user_text: str) -> str:
         return "{}"
 
     url = "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     payload = {
         "model": MODEL,
         "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_text}],
@@ -57,19 +53,28 @@ async def ask_llm_json(system_prompt: str, user_text: str) -> str:
         "max_tokens": 4000,
     }
 
-    async with httpx.AsyncClient(verify=False) as client:
-        try:
-            response = await client.post(url, headers=headers, json=payload, timeout=60.0)
-            if response.status_code == 200:
-                res_json = response.json()
-                text = res_json["choices"][0]["message"]["content"]
-
-                if "```json" in text:
-                    text = text.split("```json")[1].split("```")[0].strip()
-                elif "```" in text:
-                    text = text.split("```")[1].split("```")[0].strip()
-
-                return text
-        except Exception:
-            pass
+    for attempt in range(2):
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        async with httpx.AsyncClient(verify=False) as client:
+            try:
+                response = await client.post(url, headers=headers, json=payload, timeout=60.0)
+                if response.status_code == 200:
+                    res_json = response.json()
+                    text = res_json["choices"][0]["message"]["content"]
+                    if "```json" in text:
+                        text = text.split("```json")[1].split("```")[0].strip()
+                    elif "```" in text:
+                        text = text.split("```")[1].split("```")[0].strip()
+                    return text
+                elif response.status_code == 401 and attempt == 0:
+                    global _cached_token
+                    _cached_token = None
+                    token = await get_giga_token(force_refresh=True)
+                    if not token:
+                        return "{}"
+                    continue
+                else:
+                    return "{}"
+            except Exception:
+                return "{}"
     return "{}"
